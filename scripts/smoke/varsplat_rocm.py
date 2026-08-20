@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-GPU qualification for VarSplat's ROCm execution capsule."""
+"""Real-GPU qualification for VarSplat's CUDA or ROCm execution capsule."""
 from __future__ import annotations
 
 import json
@@ -20,8 +20,13 @@ from diff_gaussian_rasterization import (
     GaussianRasterizer as PoseRasterizer,
 )
 
-assert os.environ.get("EXPECT_BACKEND") == "rocm"
-assert torch.cuda.is_available() and torch.version.hip, "ROCm torch backend unavailable"
+backend = os.environ.get("EXPECT_BACKEND", "").strip().lower()
+assert backend in {"rocm", "cuda"}, "EXPECT_BACKEND must be rocm or cuda"
+assert torch.cuda.is_available(), "torch GPU backend unavailable"
+if backend == "rocm":
+    assert torch.version.hip, "ROCm image must expose torch.version.hip"
+else:
+    assert torch.version.hip is None, "CUDA image unexpectedly exposes HIP"
 device = torch.device("cuda:0")
 
 # 1. Exact FAISS behavior used by src/gsr/overlap.py: CPU index promoted to
@@ -41,8 +46,8 @@ assert isinstance(indices, torch.Tensor), type(indices)
 assert distances.is_cuda and indices.is_cuda
 assert torch.isfinite(distances).all() and torch.equal(indices.flatten(), torch.arange(4, device=device))
 
-# 2. AMD Open3D HIP Tensor + exact RGB-D odometry surface used by VisualOdometer.
-assert o3d.core.cuda.is_available(), "AMD Open3D HIP GPU backend unavailable"
+# 2. Open3D Tensor + exact RGB-D odometry surface used by VisualOdometer.
+assert o3d.core.cuda.is_available(), "Open3D GPU backend unavailable"
 o3d_device = o3d.core.Device("CUDA:0")
 tensor = o3d.core.Tensor([[1.0, 2.0], [3.0, 4.0]], o3d.core.Dtype.Float32, o3d_device)
 assert abs(float((tensor * 2.0 + 1.0).sum().cpu().numpy()) - 24.0) < 1e-5
@@ -154,8 +159,10 @@ assert theta.grad is not None and rho.grad is not None
 assert torch.isfinite(theta.grad).all() and torch.isfinite(rho.grad).all()
 
 print(json.dumps({
-    "backend": "rocm",
+    "backend": backend,
     "hip": torch.version.hip,
+    "cuda": torch.version.cuda,
+    "torch": torch.__version__,
     "torch_device": torch.cuda.get_device_name(0),
     "open3d_version": o3d.__version__,
     "capabilities": [
