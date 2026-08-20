@@ -1,0 +1,113 @@
+# VarSplat controlled/stress ROCm image.
+# This preserves the exact VarSplat mapping dependencies while reusing AMD's
+# Open3D and FAISS ROCm ports. Paper-mode CUDA remains a separate identity.
+ARG ROCM_PYTORCH_IMAGE=rocm/pytorch:rocm7.2.4_ubuntu22.04_py3.10_pytorch_release_2.9.1@sha256:9c9592175fece788d6c0b86059012f49b568dc95c98c13879dfdf89c30342559
+FROM ${ROCM_PYTORCH_IMAGE} AS build
+
+ARG VARSPLAT_UPSTREAM_SHA=65e3623b9e0e602be9176e41bc914bde8bf48411
+ARG OPEN3D_AMD_SHA=50bb2505be991392f7cdfd040802db7bbf6ef2a8
+ARG FAISS_AMD_SHA=01a09e824b4792d1ef4f14ef5cdb99c37737c353
+ARG RASTERIZER_VAR_SHA=b7f9982db6d8d7e80c953670181b9d2e721ea8f2
+ARG POSE_RASTERIZER_SHA=0a828ff840a2cd60a807b94430277591586d717a
+ARG SIMPLE_KNN_SHA=9b72c4110eb6326b8c81d0321ef172600774b22a
+ARG EVAL3D_SHA=9b3cc08be5440db9c375cc21e3bd65bb4a337db7
+ARG ROCM_ARCH=gfx1201
+ARG AMD_MOAT_SHA=f69bb67d70e7a47af00095dab7029c230a30be73
+ARG AMD_GAUSSIAN_SPLATTING_ROCM_SHA=dfb1dd1cbcc508e08c7395b27953620121dad1fc
+ENV DEBIAN_FRONTEND=noninteractive \
+    ROCM_HOME=/opt/rocm \
+    CUDA_HOME=/opt/rocm \
+    PYTORCH_ROCM_ARCH=${ROCM_ARCH} \
+    TORCH_CUDA_ARCH_LIST="" \
+    PIP_NO_CACHE_DIR=1 \
+    EXPECT_BACKEND=rocm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential git ninja-build cmake pkg-config swig libopenblas-dev gfortran \
+      xorg-dev libxcb-shm0 libglu1-mesa-dev libssl-dev libc++-dev libc++abi-dev \
+      libsdl2-dev libxi-dev libtbb-dev libosmesa6-dev libudev-dev libusb-1.0-0-dev \
+      autoconf libtool libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --upgrade pip setuptools wheel 'cmake>=3.24' ninja
+
+# AMD Open3D native HIP port. Its 0.19 base is an explicit portability
+# adaptation relative to VarSplat's author-pinned Open3D 0.18.0.
+WORKDIR /opt
+RUN git clone https://github.com/AMD-Ecosystem/Open3D.git Open3D \
+    && git -C Open3D checkout --detach ${OPEN3D_AMD_SHA} \
+    && test "$(git -C Open3D rev-parse HEAD)" = "${OPEN3D_AMD_SHA}" \
+    && cmake -S /opt/Open3D -B /opt/Open3D/build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DUSE_HIP=ON \
+      -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+      -DCMAKE_PREFIX_PATH=/opt/rocm \
+      -DCMAKE_HIP_ARCHITECTURES=${ROCM_ARCH} \
+      -DPython3_EXECUTABLE=$(which python) \
+      -DBUILD_PYTHON_MODULE=ON \
+      -DBUILD_GUI=OFF -DBUILD_WEBRTC=OFF -DBUILD_EXAMPLES=OFF \
+      -DBUILD_UNIT_TESTS=OFF -DBUILD_BENCHMARKS=OFF \
+      -DBUILD_JUPYTER_EXTENSION=OFF -DBUILD_PYTORCH_OPS=OFF \
+      -DBUILD_TENSORFLOW_OPS=OFF -DBUNDLE_OPEN3D_ML=OFF \
+      -DBUILD_ISPC_MODULE=OFF -DBUILD_COMMON_CUDA_ARCHS=OFF \
+    && cmake --build /opt/Open3D/build --target pip-package --parallel "$(nproc)" \
+    && python -m pip install /opt/Open3D/build/lib/python_package/pip_package/open3d-*.whl
+
+# AMD FAISS ROCm port. Build the Python bindings because VarSplat directly uses
+# faiss.contrib.torch_utils and passes device-resident torch tensors to GPU indexes.
+RUN git clone https://github.com/AMD-Ecosystem/faiss.git faiss \
+    && git -C faiss checkout --detach ${FAISS_AMD_SHA} \
+    && test "$(git -C faiss rev-parse HEAD)" = "${FAISS_AMD_SHA}" \
+    && cmake -S /opt/faiss -B /opt/faiss/build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DFAISS_ENABLE_GPU=ON \
+      -DFAISS_ENABLE_ROCM=ON \
+      -DFAISS_ENABLE_PYTHON=ON \
+      -DFAISS_ENABLE_CUVS=OFF \
+      -DBUILD_TESTING=OFF \
+      -DBUILD_SHARED_LIBS=ON \
+      -DBLA_VENDOR=OpenBLAS \
+      -DCMAKE_PREFIX_PATH=/opt/rocm \
+      -DCMAKE_HIP_ARCHITECTURES=${ROCM_ARCH} \
+      -DPython_EXECUTABLE=$(which python) \
+    && cmake --build /opt/faiss/build --target faiss swigfaiss --parallel "$(nproc)" \
+    && cd /opt/faiss/build/faiss/python \
+    && python setup.py install
+
+# Exact VarSplat gitlinks. Only backend/build portability edits are applied.
+RUN git clone https://github.com/anhthuan1999/gaussian_rasterizer_var.git rasterizer-var \
+    && git -C rasterizer-var checkout --detach ${RASTERIZER_VAR_SHA} \
+    && git clone https://github.com/anhthuan1999/diff-gaussian-rasterization-w-pose-var.git pose-rasterizer \
+    && git -C pose-rasterizer checkout --detach ${POSE_RASTERIZER_SHA} \
+    && git clone https://github.com/anhthuan1999/simple-knn.git simple-knn \
+    && git -C simple-knn checkout --detach ${SIMPLE_KNN_SHA}
+COPY docker/patches/hipify-varsplat-extensions.py /tmp/hipify-varsplat-extensions.py
+RUN for repo in /opt/rasterizer-var /opt/pose-rasterizer /opt/simple-knn; do \
+      cd "$repo" && python /tmp/hipify-varsplat-extensions.py; \
+    done \
+    && python -m pip install --no-build-isolation /opt/rasterizer-var \
+    && python -m pip install --no-build-isolation /opt/pose-rasterizer \
+    && python -m pip install --no-build-isolation /opt/simple-knn
+
+WORKDIR /workspace/varsplat
+COPY . /workspace/varsplat
+RUN grep -v -E '^(open3d==|faiss-gpu$|thirdparty/simple-knn$|thirdparty/gaussian_rasterizer_var$|thirdparty/diff-gaussian-rasterization-w-pose-var$)' requirements.txt > /tmp/requirements.txt \
+    && python -m pip install -r /tmp/requirements.txt \
+    && python -m pip install "git+https://github.com/anhthuan1999/evaluate_3d_reconstruction_lib.git@${EVAL3D_SHA}"
+
+COPY scripts/smoke/varsplat_rocm.py /opt/smoke/varsplat_rocm.py
+
+LABEL researchflow.method="varsplat" \
+      researchflow.upstream.sha="${VARSPLAT_UPSTREAM_SHA}" \
+      researchflow.backend="rocm" \
+      researchflow.rocm="7.2.4" \
+      researchflow.amd_moat.sha="${AMD_MOAT_SHA}" \
+      researchflow.faiss.amd.sha="${FAISS_AMD_SHA}" \
+      researchflow.open3d.amd.sha="${OPEN3D_AMD_SHA}" \
+      researchflow.open3d.author_version="0.18.0" \
+      researchflow.open3d.portability_version="0.19.0" \
+      researchflow.rasterizer_var.sha="${RASTERIZER_VAR_SHA}" \
+      researchflow.pose_rasterizer.sha="${POSE_RASTERIZER_SHA}" \
+      researchflow.simple_knn.sha="${SIMPLE_KNN_SHA}" \
+      researchflow.amd_gaussian_splatting_reference.sha="${AMD_GAUSSIAN_SPLATTING_ROCM_SHA}"
+
+CMD ["python", "/opt/smoke/varsplat_rocm.py"]
