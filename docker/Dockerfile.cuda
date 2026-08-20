@@ -1,0 +1,104 @@
+# VarSplat CUDA reference capsule.
+# Author-reported environment: Rocky Linux 8.10, Python 3.10.1, CUDA 12.6,
+# A100 80GB. Torch was not published; 2.6.0+cu126 is an explicit qualification pin.
+FROM nvidia/cuda:12.6.3-devel-ubuntu22.04
+
+ARG VARSPLAT_UPSTREAM_SHA=65e3623b9e0e602be9176e41bc914bde8bf48411
+ARG HLOC_SHA=c13273bd0ecc2917a35910fd843712a1c6243193
+ARG RASTERIZER_VAR_SHA=b7f9982db6d8d7e80c953670181b9d2e721ea8f2
+ARG POSE_RASTERIZER_SHA=0a828ff840a2cd60a807b94430277591586d717a
+ARG SIMPLE_KNN_SHA=9b72c4110eb6326b8c81d0321ef172600774b22a
+ARG EVAL3D_SHA=9b3cc08be5440db9c375cc21e3bd65bb4a337db7
+ARG TORCH_VERSION=2.6.0
+ARG TORCHVISION_VERSION=0.21.0
+ARG TORCHAUDIO_VERSION=2.6.0
+ARG FAISS_REF=v1.9.0
+ARG MINIFORGE_VERSION=24.7.1-2
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    EXPECT_BACKEND=cuda \
+    TORCH_CUDA_ARCH_LIST="8.0" \
+    CUDA_HOME=/usr/local/cuda
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential git wget ca-certificates ninja-build cmake pkg-config swig \
+      libopenblas-dev gfortran libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 \
+      libx11-6 libxi6 libxrandr2 libxinerama1 libxcursor1 libxkbcommon0 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN wget -q \
+      "https://github.com/conda-forge/miniforge/releases/download/${MINIFORGE_VERSION}/Miniforge3-${MINIFORGE_VERSION}-Linux-x86_64.sh" \
+      -O /tmp/miniforge.sh \
+    && bash /tmp/miniforge.sh -b -p /opt/conda \
+    && rm /tmp/miniforge.sh \
+    && /opt/conda/bin/conda create -y -n varsplat python=3.10.1 pip \
+    && /opt/conda/bin/conda clean -afy
+ENV PATH=/opt/conda/envs/varsplat/bin:/opt/conda/bin:${PATH}
+
+RUN python -m pip install --upgrade pip setuptools wheel 'cmake>=3.24' ninja \
+    && python -m pip install \
+      torch==${TORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} \
+      --index-url https://download.pytorch.org/whl/cu126
+
+# Deterministic CUDA FAISS build. VarSplat's requirements only say faiss-gpu,
+# so this reference capsule records v1.9.0 as an explicit qualification pin.
+WORKDIR /opt
+RUN git clone --depth 1 --branch ${FAISS_REF} https://github.com/facebookresearch/faiss.git faiss \
+    && cmake -S /opt/faiss -B /opt/faiss/build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DFAISS_ENABLE_GPU=ON \
+      -DFAISS_ENABLE_PYTHON=ON \
+      -DBUILD_TESTING=OFF \
+      -DBUILD_SHARED_LIBS=ON \
+      -DBLA_VENDOR=OpenBLAS \
+      -DCMAKE_CUDA_ARCHITECTURES=80 \
+      -DPython_EXECUTABLE=$(which python) \
+    && cmake --build /opt/faiss/build --target faiss swigfaiss --parallel "$(nproc)" \
+    && cd /opt/faiss/build/faiss/python \
+    && python setup.py install
+
+# Exact VarSplat GPU-extension gitlinks.
+RUN git clone https://github.com/anhthuan1999/gaussian_rasterizer_var.git rasterizer-var \
+    && git -C rasterizer-var checkout --detach ${RASTERIZER_VAR_SHA} \
+    && test "$(git -C rasterizer-var rev-parse HEAD)" = "${RASTERIZER_VAR_SHA}" \
+    && git clone https://github.com/anhthuan1999/diff-gaussian-rasterization-w-pose-var.git pose-rasterizer \
+    && git -C pose-rasterizer checkout --detach ${POSE_RASTERIZER_SHA} \
+    && test "$(git -C pose-rasterizer rev-parse HEAD)" = "${POSE_RASTERIZER_SHA}" \
+    && git clone https://github.com/anhthuan1999/simple-knn.git simple-knn \
+    && git -C simple-knn checkout --detach ${SIMPLE_KNN_SHA} \
+    && test "$(git -C simple-knn rev-parse HEAD)" = "${SIMPLE_KNN_SHA}" \
+    && python -m pip install --no-build-isolation /opt/rasterizer-var \
+    && python -m pip install --no-build-isolation /opt/pose-rasterizer \
+    && python -m pip install --no-build-isolation /opt/simple-knn
+
+# Exact HLoc gitlink used for loop detection / registration.
+RUN git clone https://github.com/cvg/Hierarchical-Localization.git hloc \
+    && git -C hloc checkout --detach ${HLOC_SHA} \
+    && test "$(git -C hloc rev-parse HEAD)" = "${HLOC_SHA}" \
+    && python -m pip install --no-build-isolation /opt/hloc
+
+WORKDIR /workspace/varsplat
+COPY . /workspace/varsplat
+RUN grep -v -E '^(faiss-gpu$|thirdparty/simple-knn$|thirdparty/gaussian_rasterizer_var$|thirdparty/diff-gaussian-rasterization-w-pose-var$)' requirements.txt > /tmp/requirements.txt \
+    && python -m pip install -r /tmp/requirements.txt \
+    && python -m pip install "git+https://github.com/anhthuan1999/evaluate_3d_reconstruction_lib.git@${EVAL3D_SHA}"
+
+COPY scripts/smoke/varsplat_rocm.py /opt/smoke/varsplat_gpu.py
+
+LABEL researchflow.method="varsplat" \
+      researchflow.upstream.sha="${VARSPLAT_UPSTREAM_SHA}" \
+      researchflow.backend="cuda" \
+      researchflow.cuda="12.6" \
+      researchflow.python="3.10.1" \
+      researchflow.torch="${TORCH_VERSION}+cu126" \
+      researchflow.torch.provenance="qualification-pin-author-unpublished" \
+      researchflow.author.os="Rocky Linux 8.10" \
+      researchflow.container.os="Ubuntu 22.04" \
+      researchflow.faiss.ref="${FAISS_REF}" \
+      researchflow.faiss.provenance="qualification-pin-author-unpublished" \
+      researchflow.hloc.sha="${HLOC_SHA}" \
+      researchflow.rasterizer_var.sha="${RASTERIZER_VAR_SHA}" \
+      researchflow.pose_rasterizer.sha="${POSE_RASTERIZER_SHA}" \
+      researchflow.simple_knn.sha="${SIMPLE_KNN_SHA}"
+
+CMD ["python", "/opt/smoke/varsplat_gpu.py"]
